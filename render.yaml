@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: bmm-admin-api
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      # Set these as SECRETS in the Render dashboard (sync:false = not stored in repo)
+      - key: PREVIOUS_MONGODB_URL
+        sync: false
+      - key: MONGODB_URL
+        sync: false
+      - key: PREVIOUS_DATABASE_NAME
+        value: employee_db
+      - key: DATABASE_NAME
+        value: employee_db
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRE_MINUTES
+        value: "720"
+      - key: ALLOWED_ADMIN_EMAILS
+        value: "chanduchelliboyina3@gmail.com,bbmmwdo.org@gmail.com"
+      # Set to your Vercel URL after the frontend deploys, e.g. https://bmm-admin.vercel.app
+      - key: FRONTEND_ORIGINS
+        sync: false
