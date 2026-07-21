@@ -26,8 +26,8 @@ export function SignIn() {
     setError('');
     setIsSubmitting(true);
     try {
-      await login(formData.email, formData.password);
-      navigate('/');
+      const u = await login(formData.email, formData.password);
+      navigate(u.role === 'employee' ? '/portal' : '/');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid email or password.');
     } finally {
@@ -101,11 +101,19 @@ export function SignIn() {
           </button>
         </form>
 
-        <div className="mt-6 text-center text-sm">
-          <span className="text-muted-foreground">Don't have an account? </span>
-          <Link to="/signup" className="text-blue-600 hover:underline font-medium">
-            Create account
-          </Link>
+        <div className="mt-6 text-center text-sm space-y-1">
+          <div>
+            <span className="text-muted-foreground">Admin account? </span>
+            <Link to="/signup" className="text-blue-600 hover:underline font-medium">
+              Create admin account
+            </Link>
+          </div>
+          <div>
+            <span className="text-muted-foreground">Are you an employee? </span>
+            <Link to="/employee-signup" className="text-blue-600 hover:underline font-medium">
+              Employee sign up
+            </Link>
+          </div>
         </div>
       </div>
     </div>

@@ -1,8 +1,9 @@
 import { Navigate, Outlet } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
+import type { Role } from '../../contexts/AuthContext';
 
-export function ProtectedRoute() {
-  const { isAuthenticated, isLoading } = useAuth();
+export function ProtectedRoute({ requiredRole }: { requiredRole?: Role }) {
+  const { isAuthenticated, isLoading, user } = useAuth();
 
   if (isLoading) {
     return (
@@ -12,8 +13,16 @@ export function ProtectedRoute() {
     );
   }
 
-  if (!isAuthenticated) {
+  if (!isAuthenticated || !user) {
     return <Navigate to="/signin" replace />;
+  }
+
+  // Missing role (older sessions) is treated as admin, matching the backend default.
+  const role: Role = user.role ?? 'admin';
+
+  // Wrong role → send to that role's home
+  if (requiredRole && role !== requiredRole) {
+    return <Navigate to={role === 'employee' ? '/portal' : '/'} replace />;
   }
 
   return <Outlet />;

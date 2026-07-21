@@ -2,9 +2,13 @@ import { createContext, useContext, useState, useEffect } from 'react';
 import type { ReactNode } from 'react';
 import { api, setToken, clearToken, getToken } from '../lib/api';
 
+export type Role = 'admin' | 'employee';
+
 interface AuthUser {
   email: string;
   name: string;
+  role: Role;
+  employeeId?: string | null;
 }
 
 interface LoginResponse {
@@ -13,12 +17,25 @@ interface LoginResponse {
   user: AuthUser;
 }
 
+export interface EmployeeSignupDetails {
+  name: string;
+  email: string;
+  password: string;
+  phone?: string;
+  role?: string;
+  department?: string;
+  location?: string;
+  gender?: string;
+  dateOfBirth?: string;
+}
+
 interface AuthContextType {
   isAuthenticated: boolean;
   isLoading: boolean;
   user: AuthUser | null;
-  login: (email: string, password: string) => Promise<void>;
+  login: (email: string, password: string) => Promise<AuthUser>;
   register: (name: string, email: string, password: string) => Promise<void>;
+  registerEmployee: (details: EmployeeSignupDetails) => Promise<void>;
   logout: () => void;
 }
 
@@ -29,7 +46,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Restore session from localStorage on mount
   useEffect(() => {
     const token = getToken();
     const storedUser = localStorage.getItem(USER_KEY);
@@ -49,10 +65,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setToken(res.access_token);
     localStorage.setItem(USER_KEY, JSON.stringify(res.user));
     setUser(res.user);
+    return res.user;
   };
 
   const register = async (name: string, email: string, password: string) => {
     await api.post('/api/auth/register', { name, email, password });
+  };
+
+  const registerEmployee = async (details: EmployeeSignupDetails) => {
+    await api.post('/api/auth/register-employee', details);
   };
 
   const logout = () => {
@@ -63,7 +84,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ isAuthenticated: !!user, isLoading, user, login, register, logout }}
+      value={{ isAuthenticated: !!user, isLoading, user, login, register, registerEmployee, logout }}
     >
       {children}
     </AuthContext.Provider>

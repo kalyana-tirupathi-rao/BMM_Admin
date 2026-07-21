@@ -61,3 +61,18 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload"
         )
     return payload
+
+
+def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    """FastAPI dependency: only allows tokens whose role is 'admin'.
+
+    Tokens issued before roles existed have no 'role' claim; treat those as admin
+    for backward compatibility.
+    """
+    role = user.get("role", "admin")
+    if role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required.",
+        )
+    return user

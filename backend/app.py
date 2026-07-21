@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from bson.objectid import ObjectId
 
 from database import connect_to_mongo, close_mongo_connection, get_db, get_previous_db
-from auth import hash_password, verify_password, create_access_token, get_current_user
+from auth import hash_password, verify_password, create_access_token, get_current_user, require_admin
 
 # Only these emails may register an admin account (configurable via env).
 ALLOWED_ADMIN_EMAILS = [
@@ -117,6 +117,18 @@ class RegisterRequest(BaseModel):
     name: str
     email: str
     password: str
+
+
+class EmployeeRegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    phone: Optional[str] = ""
+    role: Optional[str] = ""
+    department: Optional[str] = ""
+    location: Optional[str] = ""
+    gender: Optional[str] = ""
+    dateOfBirth: Optional[str] = ""
 
 
 class LoginRequest(BaseModel):
@@ -285,10 +297,51 @@ async def register(body: RegisterRequest):
         "name": body.name.strip(),
         "email": email,
         "password_hash": hash_password(body.password),
+        "role": "admin",
+        "status": "active",
         "created_at": datetime.now(),
     }
     await db.users.insert_one(doc)
     return {"message": "Account created successfully. You can now sign in."}
+
+
+@app.post("/api/auth/register-employee")
+async def register_employee(body: EmployeeRegisterRequest):
+    """Open self-signup for employees. Account is created as 'pending' and
+    requires admin approval before it can log in."""
+    db = get_previous_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection not active")
+
+    email = body.email.strip().lower()
+    if not _valid_password(body.password):
+        raise HTTPException(
+            status_code=400,
+            detail="Password must be 8+ chars with upper, lower, number, special character, and no spaces.",
+        )
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    doc = {
+        "name": body.name.strip(),
+        "email": email,
+        "password_hash": hash_password(body.password),
+        "role": "employee",
+        "status": "pending",
+        "employee_id": None,
+        # details captured at signup, used to create the employee record on approval
+        "details": {
+            "phone": body.phone or "",
+            "role": body.role or "",
+            "department": body.department or "",
+            "location": body.location or "",
+            "gender": body.gender or "",
+            "dateOfBirth": body.dateOfBirth or "",
+        },
+        "created_at": datetime.now(),
+    }
+    await db.users.insert_one(doc)
+    return {"message": "Signup received. Your account is pending admin approval."}
 
 
 @app.post("/api/auth/login")
@@ -302,22 +355,239 @@ async def login(body: LoginRequest):
     if not user or not verify_password(body.password, user.get("password_hash", "")):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-    token = create_access_token(subject=email, extra={"name": user.get("name", "")})
+    role = user.get("role", "admin")
+    status_val = user.get("status", "active")
+
+    if role == "employee" and status_val != "active":
+        if status_val == "pending":
+            raise HTTPException(status_code=403, detail="Your account is pending admin approval.")
+        raise HTTPException(status_code=403, detail="Your account access has been declined.")
+
+    token = create_access_token(
+        subject=email,
+        extra={
+            "name": user.get("name", ""),
+            "role": role,
+            "employee_id": user.get("employee_id"),
+        },
+    )
     return {
         "access_token": token,
         "token_type": "bearer",
-        "user": {"email": email, "name": user.get("name", "")},
+        "user": {
+            "email": email,
+            "name": user.get("name", ""),
+            "role": role,
+            "employeeId": user.get("employee_id"),
+        },
     }
 
 
 @app.get("/api/auth/me")
 async def get_me(user: dict = Depends(get_current_user)):
-    return {"email": user.get("sub"), "name": user.get("name", "")}
+    return {
+        "email": user.get("sub"),
+        "name": user.get("name", ""),
+        "role": user.get("role", "admin"),
+        "employeeId": user.get("employee_id"),
+    }
+
+
+# ─── Admin: approve / reject employee signups ─────────────────
+def _map_pending_user(u: dict) -> dict:
+    d = u.get("details", {}) or {}
+    return {
+        "id": str(u["_id"]),
+        "name": u.get("name", ""),
+        "email": u.get("email", ""),
+        "status": u.get("status", "pending"),
+        "phone": d.get("phone", ""),
+        "role": d.get("role", ""),
+        "department": d.get("department", ""),
+        "location": d.get("location", ""),
+        "createdAt": u.get("created_at").strftime("%Y-%m-%d %H:%M")
+        if isinstance(u.get("created_at"), datetime) else "",
+    }
+
+
+@app.get("/api/admin/pending-users")
+async def list_pending_users(_admin: dict = Depends(require_admin)):
+    db = get_previous_db()
+    if db is None:
+        return []
+    cursor = db.users.find({"role": "employee", "status": "pending"}).sort("created_at", -1)
+    return [_map_pending_user(u) async for u in cursor]
+
+
+@app.post("/api/admin/users/{user_id}/approve")
+async def approve_user(user_id: str, _admin: dict = Depends(require_admin)):
+    db = get_previous_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection not active")
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+
+    user = await db.users.find_one({"_id": oid})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.get("employee_id"):
+        return {"message": "Already approved", "employeeId": user["employee_id"]}
+
+    # Create the employee record from the signup details
+    d = user.get("details", {}) or {}
+    new_id = await _next_employee_id(db)
+    emp_doc = {
+        "employee_id": new_id,
+        "full_name": user.get("name", "Unknown"),
+        "email": user.get("email", "N/A"),
+        "role": d.get("role", ""),
+        "department": d.get("department", ""),
+        "phone": d.get("phone", "N/A"),
+        "address": d.get("location", "N/A"),
+        "gender": d.get("gender", "N/A"),
+        "date_of_birth": d.get("dateOfBirth", "N/A"),
+        "joining_date": datetime.now().strftime("%Y-%m-%d"),
+        "created_at": datetime.now(),
+    }
+    await db.employees.insert_one(emp_doc)
+    await db.users.update_one(
+        {"_id": oid}, {"$set": {"status": "active", "employee_id": new_id}}
+    )
+    return {"message": "Employee approved", "employeeId": new_id}
+
+
+@app.post("/api/admin/users/{user_id}/reject")
+async def reject_user(user_id: str, _admin: dict = Depends(require_admin)):
+    db = get_previous_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection not active")
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    result = await db.users.update_one({"_id": oid}, {"$set": {"status": "rejected"}})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"message": "Signup rejected"}
+
+
+# ─── Employee self-service (own data only) ────────────────────
+def _require_employee_id(user: dict) -> str:
+    emp_id = user.get("employee_id")
+    if not emp_id:
+        raise HTTPException(status_code=403, detail="No employee record linked to this account.")
+    return emp_id
+
+
+@app.get("/api/me/profile", response_model=Employee)
+async def my_profile(user: dict = Depends(get_current_user)):
+    db = get_previous_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection not active")
+    emp_id = _require_employee_id(user)
+    doc = await _find_employee_doc(db, emp_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Employee record not found")
+    return Employee(**_map_employee(doc, fallback_id=emp_id))
+
+
+@app.get("/api/me/attendance")
+async def my_attendance(user: dict = Depends(get_current_user)):
+    db = get_previous_db()
+    if db is None:
+        return []
+    emp_id = _require_employee_id(user)
+    cursor = db.attendance.find({"employee_id": emp_id}).sort("login_date", -1).limit(90)
+    return [_map_attendance(att) async for att in cursor]
+
+
+@app.get("/api/me/updates")
+async def my_updates(user: dict = Depends(get_current_user)):
+    db = get_previous_db()
+    if db is None:
+        return []
+    emp_id = _require_employee_id(user)
+    cursor = db.daily_updates.find({"employee_id": emp_id}).sort("created_at", -1)
+    updates = []
+    async for doc in cursor:
+        created = doc.get("created_at", "")
+        date_str = created.strftime("%Y-%m-%d") if isinstance(created, datetime) else str(created)[:10]
+        updates.append({
+            "id": str(doc["_id"]),
+            "date": date_str,
+            "description": doc.get("notes", ""),
+            "imageUrl": (doc.get("images") or [""])[0] if doc.get("images") else "",
+        })
+    return updates
+
+
+class MyUpdateCreate(BaseModel):
+    description: str
+    imageUrl: Optional[str] = ""
+
+
+@app.post("/api/me/updates")
+async def create_my_update(body: MyUpdateCreate, user: dict = Depends(get_current_user)):
+    db = get_previous_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection not active")
+    emp_id = _require_employee_id(user)
+    doc = {
+        "employee_id": emp_id,
+        "notes": body.description,
+        "images": [body.imageUrl] if body.imageUrl else [],
+        "created_at": datetime.now(),
+    }
+    result = await db.daily_updates.insert_one(doc)
+    return {
+        "id": str(result.inserted_id),
+        "date": doc["created_at"].strftime("%Y-%m-%d"),
+        "description": body.description,
+        "imageUrl": body.imageUrl or "",
+    }
+
+
+@app.get("/api/me/leaves")
+async def my_leaves(user: dict = Depends(get_current_user)):
+    db = get_previous_db()
+    if db is None:
+        return []
+    emp_id = _require_employee_id(user)
+    cursor = db.leaves.find({"employee_id": emp_id}).sort("created_at", -1)
+    return [_map_leave(doc) async for doc in cursor]
+
+
+class MyLeaveCreate(BaseModel):
+    type: str
+    startDate: str
+    endDate: str
+    reason: Optional[str] = ""
+
+
+@app.post("/api/me/leaves")
+async def create_my_leave(body: MyLeaveCreate, user: dict = Depends(get_current_user)):
+    db = get_previous_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection not active")
+    emp_id = _require_employee_id(user)
+    doc = {
+        "employee_id": emp_id,
+        "leave_type": body.type,
+        "start_date": body.startDate,
+        "end_date": body.endDate,
+        "reason": body.reason or "",
+        "status": "Pending",
+        "created_at": datetime.now(),
+    }
+    result = await db.leaves.insert_one(doc)
+    return _map_leave({**doc, "_id": result.inserted_id})
 
 
 # ─── Employee Endpoints ───────────────────────────────────────
 @app.get("/api/employees", response_model=List[Employee])
-async def get_all_employees(_user: dict = Depends(get_current_user)):
+async def get_all_employees(_user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         return list(mock_employees.values())
@@ -332,7 +602,7 @@ async def get_all_employees(_user: dict = Depends(get_current_user)):
 
 
 @app.get("/api/employees/{employee_id}", response_model=Employee)
-async def get_employee(employee_id: str, _user: dict = Depends(get_current_user)):
+async def get_employee(employee_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         if employee_id not in mock_employees:
@@ -346,7 +616,7 @@ async def get_employee(employee_id: str, _user: dict = Depends(get_current_user)
 
 
 @app.post("/api/employees", response_model=Employee)
-async def create_employee(body: EmployeeWrite, _user: dict = Depends(get_current_user)):
+async def create_employee(body: EmployeeWrite, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -373,7 +643,7 @@ async def create_employee(body: EmployeeWrite, _user: dict = Depends(get_current
 
 
 @app.put("/api/employees/{employee_id}", response_model=Employee)
-async def update_employee(employee_id: str, body: EmployeeWrite, _user: dict = Depends(get_current_user)):
+async def update_employee(employee_id: str, body: EmployeeWrite, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -411,7 +681,7 @@ async def update_employee(employee_id: str, body: EmployeeWrite, _user: dict = D
 
 
 @app.delete("/api/employees/{employee_id}")
-async def delete_employee(employee_id: str, _user: dict = Depends(get_current_user)):
+async def delete_employee(employee_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -444,7 +714,7 @@ _WORK_DEFAULTS = {
 
 
 @app.get("/api/employees/{employee_id}/work-info")
-async def get_work_info(employee_id: str, _user: dict = Depends(get_current_user)):
+async def get_work_info(employee_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         return _WORK_DEFAULTS
@@ -455,7 +725,7 @@ async def get_work_info(employee_id: str, _user: dict = Depends(get_current_user
 
 
 @app.put("/api/employees/{employee_id}/work-info")
-async def update_work_info(employee_id: str, body: WorkInfo, _user: dict = Depends(get_current_user)):
+async def update_work_info(employee_id: str, body: WorkInfo, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -467,7 +737,7 @@ async def update_work_info(employee_id: str, body: WorkInfo, _user: dict = Depen
 
 
 @app.post("/api/employees/{employee_id}/profile-picture")
-async def upload_profile_picture(employee_id: str, payload: ProfilePictureUpload, _user: dict = Depends(get_current_user)):
+async def upload_profile_picture(employee_id: str, payload: ProfilePictureUpload, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -505,7 +775,7 @@ def _map_attendance(att: dict) -> dict:
 
 
 @app.get("/api/employees/{employee_id}/attendance")
-async def get_employee_attendance(employee_id: str, _user: dict = Depends(get_current_user)):
+async def get_employee_attendance(employee_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         return []
@@ -514,7 +784,7 @@ async def get_employee_attendance(employee_id: str, _user: dict = Depends(get_cu
 
 
 @app.get("/api/attendance")
-async def get_all_attendance(_user: dict = Depends(get_current_user)):
+async def get_all_attendance(_user: dict = Depends(require_admin)):
     """Global attendance list for the Attendance Tracking page."""
     db = get_previous_db()
     if db is None:
@@ -562,7 +832,7 @@ class DailyUpdateCreate(BaseModel):
 
 
 @app.get("/api/employees/{employee_id}/updates")
-async def get_employee_updates(employee_id: str, _user: dict = Depends(get_current_user)):
+async def get_employee_updates(employee_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         return []
@@ -583,7 +853,7 @@ async def get_employee_updates(employee_id: str, _user: dict = Depends(get_curre
 
 
 @app.post("/api/employees/{employee_id}/updates")
-async def create_employee_update(employee_id: str, body: DailyUpdateCreate, _user: dict = Depends(get_current_user)):
+async def create_employee_update(employee_id: str, body: DailyUpdateCreate, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -603,7 +873,7 @@ async def create_employee_update(employee_id: str, body: DailyUpdateCreate, _use
 
 
 @app.delete("/api/updates/{update_id}")
-async def delete_employee_update(update_id: str, _user: dict = Depends(get_current_user)):
+async def delete_employee_update(update_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -624,7 +894,7 @@ class ActivityCreate(BaseModel):
 
 
 @app.get("/api/employees/{employee_id}/activities")
-async def get_employee_activities(employee_id: str, _user: dict = Depends(get_current_user)):
+async def get_employee_activities(employee_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         return []
@@ -645,7 +915,7 @@ async def get_employee_activities(employee_id: str, _user: dict = Depends(get_cu
 
 
 @app.post("/api/employees/{employee_id}/activities")
-async def create_employee_activity(employee_id: str, body: ActivityCreate, _user: dict = Depends(get_current_user)):
+async def create_employee_activity(employee_id: str, body: ActivityCreate, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -665,7 +935,7 @@ async def create_employee_activity(employee_id: str, body: ActivityCreate, _user
 
 
 @app.delete("/api/activities/{activity_id}")
-async def delete_employee_activity(activity_id: str, _user: dict = Depends(get_current_user)):
+async def delete_employee_activity(activity_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -696,7 +966,7 @@ def _map_leave(doc: dict, emp_name: str = "") -> dict:
 
 
 @app.get("/api/employees/{employee_id}/leaves")
-async def get_employee_leaves(employee_id: str, _user: dict = Depends(get_current_user)):
+async def get_employee_leaves(employee_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         return []
@@ -707,7 +977,7 @@ async def get_employee_leaves(employee_id: str, _user: dict = Depends(get_curren
 
 
 @app.get("/api/leaves")
-async def get_all_leaves(_user: dict = Depends(get_current_user)):
+async def get_all_leaves(_user: dict = Depends(require_admin)):
     """Global leave list for the Leave Management page."""
     db = get_previous_db()
     if db is None:
@@ -726,7 +996,7 @@ async def get_all_leaves(_user: dict = Depends(get_current_user)):
 
 
 @app.put("/api/leaves/{leave_id}")
-async def update_leave_status(leave_id: str, body: LeaveStatusUpdate, _user: dict = Depends(get_current_user)):
+async def update_leave_status(leave_id: str, body: LeaveStatusUpdate, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -743,7 +1013,7 @@ async def update_leave_status(leave_id: str, body: LeaveStatusUpdate, _user: dic
 
 # ─── Dashboard Stats ──────────────────────────────────────────
 @app.get("/api/dashboard/stats")
-async def dashboard_stats(_user: dict = Depends(get_current_user)):
+async def dashboard_stats(_user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         return {
@@ -802,7 +1072,7 @@ def _map_notification(doc: dict) -> dict:
 
 
 @app.get("/api/notifications")
-async def get_notifications(include_deleted: bool = False, _user: dict = Depends(get_current_user)):
+async def get_notifications(include_deleted: bool = False, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         return []
@@ -811,7 +1081,7 @@ async def get_notifications(include_deleted: bool = False, _user: dict = Depends
 
 
 @app.post("/api/notifications")
-async def create_notification(notif: NotificationBase, _user: dict = Depends(get_current_user)):
+async def create_notification(notif: NotificationBase, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -827,7 +1097,7 @@ async def create_notification(notif: NotificationBase, _user: dict = Depends(get
 
 
 @app.put("/api/notifications/{notif_id}")
-async def edit_notification(notif_id: str, notif: NotificationBase, _user: dict = Depends(get_current_user)):
+async def edit_notification(notif_id: str, notif: NotificationBase, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -845,7 +1115,7 @@ async def edit_notification(notif_id: str, notif: NotificationBase, _user: dict 
 
 
 @app.delete("/api/notifications/{notif_id}")
-async def delete_notification(notif_id: str, _user: dict = Depends(get_current_user)):
+async def delete_notification(notif_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
@@ -860,7 +1130,7 @@ async def delete_notification(notif_id: str, _user: dict = Depends(get_current_u
 
 
 @app.post("/api/notifications/{notif_id}/undo")
-async def undo_delete_notification(notif_id: str, _user: dict = Depends(get_current_user)):
+async def undo_delete_notification(notif_id: str, _user: dict = Depends(require_admin)):
     db = get_previous_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database connection not active")
