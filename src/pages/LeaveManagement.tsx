@@ -67,8 +67,8 @@ export function LeaveManagement() {
   return (
     <div className="space-y-6 animate-in fade-in duration-500 pb-10">
       <div>
-        <h1 className="text-3xl font-bold tracking-tight text-foreground">Leave Management</h1>
-        <p className="text-muted-foreground mt-1">Manage employee leave requests for the financial year (April - March).</p>
+        <h1 className="text-3xl font-bold tracking-tight text-foreground">Leave Approvals</h1>
+        <p className="text-muted-foreground mt-1">Review and approve employee leave requests for the financial year (April - March).</p>
         <div className="mt-3 text-xs bg-primary/10 text-primary px-3 py-2 rounded-lg border border-primary/20 inline-block font-medium">
           <Info className="w-4 h-4 inline mr-1" />
           Sundays are automatically declared as holidays and excluded from leave duration.

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
-import { Users, MapPin, LayoutDashboard, LogOut, Bell, Clock, UserPlus } from 'lucide-react';
+import { Users, MapPin, LayoutDashboard, LogOut, Bell, Clock, UserPlus, CalendarCheck } from 'lucide-react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { useAuth } from '../../contexts/AuthContext';
@@ -13,6 +13,7 @@ const navItems = [
   { icon: LayoutDashboard, label: 'Dashboard', to: '/' },
   { icon: Users, label: 'Employee Management', to: '/employees' },
   { icon: UserPlus, label: 'Pending Approvals', to: '/approvals' },
+  { icon: CalendarCheck, label: 'Leave Approvals', to: '/leave-management' },
   { icon: Bell, label: 'Notifications', to: '/notifications' },
   { icon: MapPin, label: 'Attendance Tracking', to: '/attendance' },
 ];

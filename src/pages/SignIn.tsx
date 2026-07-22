@@ -1,12 +1,14 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Mail, Lock } from 'lucide-react';
+import { Mail, Lock, Shield, UserRound } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import type { Role } from '../contexts/AuthContext';
 
 export function SignIn() {
   const navigate = useNavigate();
-  const { login } = useAuth();
+  const { login, logout } = useAuth();
 
+  const [loginAs, setLoginAs] = useState<Role>('admin');
   const [formData, setFormData] = useState({
     email: '',
     password: '',
@@ -27,6 +29,15 @@ export function SignIn() {
     setIsSubmitting(true);
     try {
       const u = await login(formData.email, formData.password);
+      // Enforce the selected login type matches the account's actual role
+      if (u.role !== loginAs) {
+        logout();
+        setError(
+          `This is ${u.role === 'admin' ? 'an admin' : 'an employee'} account. ` +
+          `Please select "${u.role === 'admin' ? 'Admin' : 'Employee'}" to sign in.`
+        );
+        return;
+      }
       navigate(u.role === 'employee' ? '/portal' : '/');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid email or password.');
@@ -43,7 +54,9 @@ export function SignIn() {
             <img src="/BMM_LOGO.jpg" alt="BMM Logo" className="w-full h-full object-contain rounded-full border border-border" />
           </div>
           <h2 className="text-2xl font-bold tracking-tight text-foreground">Welcome Back</h2>
-          <p className="text-muted-foreground text-sm mt-2">Sign in to the Admin Dashboard</p>
+          <p className="text-muted-foreground text-sm mt-2">
+            Sign in to your {loginAs === 'admin' ? 'Admin Dashboard' : 'Employee Portal'}
+          </p>
         </div>
 
         {error && (
@@ -53,6 +66,36 @@ export function SignIn() {
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="space-y-2">
+            <label className="text-sm font-medium text-foreground">Login as</label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setLoginAs('admin')}
+                className={`flex items-center justify-center space-x-2 py-2 rounded-md border text-sm font-medium transition-colors ${
+                  loginAs === 'admin'
+                    ? 'bg-primary text-primary-foreground border-primary'
+                    : 'bg-background text-foreground border-input hover:bg-muted'
+                }`}
+              >
+                <Shield className="w-4 h-4" />
+                <span>Admin</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLoginAs('employee')}
+                className={`flex items-center justify-center space-x-2 py-2 rounded-md border text-sm font-medium transition-colors ${
+                  loginAs === 'employee'
+                    ? 'bg-primary text-primary-foreground border-primary'
+                    : 'bg-background text-foreground border-input hover:bg-muted'
+                }`}
+              >
+                <UserRound className="w-4 h-4" />
+                <span>Employee</span>
+              </button>
+            </div>
+          </div>
+
           <div className="space-y-2">
             <label className="text-sm font-medium text-foreground">Email</label>
             <div className="relative">
