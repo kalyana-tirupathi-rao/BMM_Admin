@@ -3,17 +3,21 @@ from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import re
+import secrets
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from contextlib import asynccontextmanager
 
 from bson.objectid import ObjectId
+from starlette.concurrency import run_in_threadpool
 
 from database import connect_to_mongo, close_mongo_connection, get_db, get_previous_db
-from auth import hash_password, verify_password, create_access_token, get_current_user, require_admin
+from auth import JWT_SECRET, hash_password, verify_password, create_access_token, get_current_user, require_admin
 
 # Only these emails may register an admin account. Set ALLOWED_ADMIN_EMAILS in the
 # environment; if it is missing, no one can register as admin (existing admins can
@@ -105,7 +109,6 @@ class LeaveStatusUpdate(BaseModel):
 class OTPRequest(BaseModel):
     name: str
     email: str
-    otp: str
 
 
 class ProfilePictureUpload(BaseModel):
@@ -116,6 +119,7 @@ class RegisterRequest(BaseModel):
     name: str
     email: str
     password: str
+    otp: str
 
 
 class EmployeeRegisterRequest(BaseModel):
@@ -233,40 +237,101 @@ def read_root():
 
 
 # ─── Auth / OTP ───────────────────────────────────────────────
-@app.post("/api/auth/send-otp")
-def send_otp_email(request: OTPRequest):
-    import os
-    from dotenv import load_dotenv
+# The server generates the one-time code, emails it, and stores only an HMAC of
+# it. Registration must present the code. Codes are single-use, expire, allow a
+# limited number of wrong guesses, and can be re-sent at most once a minute.
+OTP_TTL = timedelta(minutes=10)
+OTP_RESEND_AFTER = timedelta(seconds=60)
+OTP_MAX_ATTEMPTS = 5
+OTP_SENT_MESSAGE = "If this email is authorized, a verification code has been sent."
 
-    load_dotenv()
-    sender_email = os.getenv("SMTP_SENDER_EMAIL")
-    sender_password = os.getenv("SMTP_SENDER_PASSWORD")
 
-    if not sender_email or not sender_password:
-        raise HTTPException(status_code=500, detail="SMTP credentials not configured in backend")
+def _utcnow() -> datetime:
+    # Naive UTC, matching how MongoDB returns datetimes and how TTL indexes compare.
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
+
+def _otp_digest(email: str, code: str) -> str:
+    return hmac.new(JWT_SECRET.encode(), f"{email}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def _send_otp_mail(sender_email: str, sender_password: str, to_email: str, name: str, code: str) -> None:
     msg = MIMEMultipart()
     msg["From"] = f"BMM Admin Portal <{sender_email}>"
-    msg["To"] = request.email
-    msg["Subject"] = "BMM Admin - Your Verification OTP"
+    msg["To"] = to_email
+    msg["Subject"] = "BMM Admin - Your Verification Code"
     body = (
-        f"Hello {request.name},\n\n"
-        f"Your 6-digit verification code is: {request.otp}\n\n"
+        f"Hello {name},\n\n"
+        f"Your 6-digit verification code is: {code}\n"
+        f"It expires in {int(OTP_TTL.total_seconds() // 60)} minutes.\n\n"
         "If you did not request this, please ignore this email.\n\n"
         "Best regards,\nBMM System Administrator\n"
     )
     msg.attach(MIMEText(body, "plain"))
-
-    try:
-        server = smtplib.SMTP("smtp.gmail.com", 587)
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
         server.starttls()
         server.login(sender_email, sender_password)
         server.send_message(msg)
-        server.quit()
-        return {"success": True, "message": "Email sent successfully"}
+
+
+@app.post("/api/auth/send-otp")
+async def send_otp_email(request: OTPRequest):
+    db = get_previous_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database connection not active")
+
+    email = request.email.strip().lower()
+    # Same answer for unknown emails, so the endpoint can't be used to discover
+    # the admin allowlist or to send mail to arbitrary addresses.
+    if email not in ALLOWED_ADMIN_EMAILS:
+        return {"success": True, "message": OTP_SENT_MESSAGE}
+
+    sender_email = os.getenv("SMTP_SENDER_EMAIL")
+    sender_password = os.getenv("SMTP_SENDER_PASSWORD")
+    if not sender_email or not sender_password:
+        raise HTTPException(status_code=500, detail="Email sending is not configured on the server.")
+
+    now = _utcnow()
+    previous = await db.otp_codes.find_one({"email": email})
+    if previous and now - previous["created_at"] < OTP_RESEND_AFTER:
+        raise HTTPException(status_code=429, detail="Please wait a minute before requesting another code.")
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    await db.otp_codes.create_index("expires_at", expireAfterSeconds=0)
+    await db.otp_codes.update_one(
+        {"email": email},
+        {"$set": {
+            "code_hash": _otp_digest(email, code),
+            "created_at": now,
+            "expires_at": now + OTP_TTL,
+            "attempts": 0,
+        }},
+        upsert=True,
+    )
+
+    try:
+        await run_in_threadpool(_send_otp_mail, sender_email, sender_password, email, request.name.strip(), code)
     except Exception as e:
-        print(f"SMTP Error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to send email: {str(e)}")
+        await db.otp_codes.delete_one({"email": email})
+        print(f"SMTP Error: {e}")
+        raise HTTPException(status_code=502, detail="Could not send the verification email. Please try again.")
+
+    return {"success": True, "message": OTP_SENT_MESSAGE}
+
+
+async def _consume_otp(db, email: str, code: str) -> None:
+    """Raise HTTPException unless `code` is the current, unexpired code for `email`.
+    A correct code is deleted so it cannot be reused."""
+    record = await db.otp_codes.find_one({"email": email})
+    if not record or record["expires_at"] < _utcnow():
+        raise HTTPException(status_code=400, detail="The verification code has expired or was not requested. Request a new code.")
+    if record.get("attempts", 0) >= OTP_MAX_ATTEMPTS:
+        await db.otp_codes.delete_one({"email": email})
+        raise HTTPException(status_code=429, detail="Too many incorrect codes. Request a new code.")
+    if not hmac.compare_digest(record["code_hash"], _otp_digest(email, code.strip())):
+        await db.otp_codes.update_one({"email": email}, {"$inc": {"attempts": 1}})
+        raise HTTPException(status_code=400, detail="Incorrect verification code.")
+    await db.otp_codes.delete_one({"email": email})
 
 
 # ─── Auth: Register / Login ───────────────────────────────────
@@ -291,6 +356,8 @@ async def register(body: RegisterRequest):
     existing = await db.users.find_one({"email": email})
     if existing:
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    await _consume_otp(db, email, body.otp)
 
     doc = {
         "name": body.name.strip(),

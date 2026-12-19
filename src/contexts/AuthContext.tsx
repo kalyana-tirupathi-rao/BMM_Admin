@@ -34,7 +34,8 @@ interface AuthContextType {
   isLoading: boolean;
   user: AuthUser | null;
   login: (email: string, password: string) => Promise<AuthUser>;
-  register: (name: string, email: string, password: string) => Promise<void>;
+  sendSignupCode: (name: string, email: string) => Promise<void>;
+  register: (name: string, email: string, password: string, otp: string) => Promise<void>;
   registerEmployee: (details: EmployeeSignupDetails) => Promise<void>;
   logout: () => void;
 }
@@ -68,8 +69,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return res.user;
   };
 
-  const register = async (name: string, email: string, password: string) => {
-    await api.post('/api/auth/register', { name, email, password });
+  const sendSignupCode = async (name: string, email: string) => {
+    await api.post('/api/auth/send-otp', { name, email });
+  };
+
+  const register = async (name: string, email: string, password: string, otp: string) => {
+    await api.post('/api/auth/register', { name, email, password, otp });
   };
 
   const registerEmployee = async (details: EmployeeSignupDetails) => {
@@ -84,7 +89,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ isAuthenticated: !!user, isLoading, user, login, register, registerEmployee, logout }}
+      value={{ isAuthenticated: !!user, isLoading, user, login, sendSignupCode, register, registerEmployee, logout }}
     >
       {children}
     </AuthContext.Provider>

@@ -24,11 +24,11 @@ A full-stack staff management portal. Administrators manage employees, review at
 - Passwords are stored only as bcrypt hashes and must be at least 8 characters with upper and lower case, a number and a special character.
 - Signing in issues a signed JWT that expires (12 hours by default).
 - Every API route except sign-in and sign-up checks the token on the server, and admin routes also check the role. The frontend's route guards only control navigation.
-- Only emails on a server-side allowlist can register an admin account. Employee self-sign-ups stay pending until an admin approves them.
+- Only emails on a server-side allowlist can register an admin account, and only with a one-time code the server emails to that address. The server generates the code and stores only a hash of it; the code expires after 10 minutes, works once, allows 5 wrong attempts and can be re-sent once a minute.
+- Employee self-sign-ups stay pending until an admin approves them.
 - CORS is limited to the configured frontend origins. Secrets come from environment variables and are not committed.
 
 **Known limitations**
-- The emailed one-time code shown during admin sign-up is checked in the browser, not by the server; the allowlist is the server-side control.
 - Tokens are kept in the browser's local storage.
 
 ## Architecture
@@ -54,6 +54,7 @@ Attendance records are read from the shared employee database. This app displays
 | `backend/auth.py` | Password hashing, token creation and role checks |
 | `backend/database.py` | MongoDB connection |
 | `backend/seed_data.py` | Optional sample data for local development |
+| `backend/tests/` | Tests for the sign-up code flow |
 
 ## Run locally
 
@@ -80,6 +81,14 @@ npm run dev
 
 Optional: `python backend/seed_data.py` loads sample data.
 
+**Tests** (sign-up code flow; no database or email account needed):
+
+```bash
+cd backend
+pip install pytest httpx
+pytest
+```
+
 ## Configuration
 
 | Variable | Where | Purpose |
@@ -89,7 +98,7 @@ Optional: `python backend/seed_data.py` loads sample data.
 | `DATABASE_NAME`, `PREVIOUS_DATABASE_NAME` | backend | Database names |
 | `JWT_SECRET`, `JWT_EXPIRE_MINUTES` | backend | Token signing secret and lifetime |
 | `ALLOWED_ADMIN_EMAILS` | backend | Comma-separated emails allowed to register as admin |
-| `SMTP_SENDER_EMAIL`, `SMTP_SENDER_PASSWORD` | backend | Gmail account and app password for one-time codes |
+| `SMTP_SENDER_EMAIL`, `SMTP_SENDER_PASSWORD` | backend | Gmail account and app password that send sign-up codes (required for admin sign-up) |
 | `FRONTEND_ORIGINS` | backend | Allowed CORS origins |
 
 ## Deployment
