@@ -15,13 +15,12 @@ from bson.objectid import ObjectId
 from database import connect_to_mongo, close_mongo_connection, get_db, get_previous_db
 from auth import hash_password, verify_password, create_access_token, get_current_user, require_admin
 
-# Only these emails may register an admin account (configurable via env).
+# Only these emails may register an admin account. Set ALLOWED_ADMIN_EMAILS in the
+# environment; if it is missing, no one can register as admin (existing admins can
+# still sign in).
 ALLOWED_ADMIN_EMAILS = [
     e.strip().lower()
-    for e in os.getenv(
-        "ALLOWED_ADMIN_EMAILS",
-        "chanduchelliboyina3@gmail.com,bbmmwdo.org@gmail.com",
-    ).split(",")
+    for e in os.getenv("ALLOWED_ADMIN_EMAILS", "").split(",")
     if e.strip()
 ]
 

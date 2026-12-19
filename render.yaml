@@ -23,8 +23,9 @@ services:
         generateValue: true
       - key: JWT_EXPIRE_MINUTES
         value: "720"
+      # Comma-separated admin emails; set as a SECRET in the Render dashboard
       - key: ALLOWED_ADMIN_EMAILS
-        value: "chanduchelliboyina3@gmail.com,bbmmwdo.org@gmail.com"
+        sync: false
       # Set to your Vercel URL after the frontend deploys, e.g. https://bmm-admin.vercel.app
       - key: FRONTEND_ORIGINS
         sync: false
